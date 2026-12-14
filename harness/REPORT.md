@@ -14,8 +14,8 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ---
 
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+- **Tên đội:** ABCD
+- **Thành viên:** Nguyễn Huy Giang (2A202603543), Trần Quốc Tuấn (2A202603561) *(còn thiếu thành viên thứ 3 trong `TEAM.md` — nhớ cập nhật khi đủ)*
 
 ## 1. Các lựa chọn kiến trúc của đội
 
@@ -60,7 +60,7 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
+| `public_case_1` | Bản nền (Baseline) | 4/12 (0/4 · 2/4 · 2/4) | `0,13 / 0,33 / 0,25 / 0,00` | 85.418 (TB 3 lượt: 0 / 151.467 / 104.786) | $0,0125 (tổng $0,0374) | N/A | 18,3 |
 | `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
 | `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
 

@@ -42,11 +42,49 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
 
     ref = str(action.get("ref") or "")
     item = _find_ref(snapshot, ref)
+    if item is None:
+        return {
+            "ok": False,
+            "error_code": "NOT_FOUND",
+            "need_reobserve": True,
+            "detail": f"ref {ref!r} không có trong snapshot",
+        }
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    same = [
+        r for r in (snapshot.get("refs") or [])
+        if r.get("role") == item.get("role") and r.get("name") == item.get("name")
+    ]
+    if len(same) >= 2:
+        desired_region = str(action.get("region") or "").strip()
+        if not desired_region:
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_TARGET",
+                "need_reobserve": True,
+                "detail": f"có {len(same)} phần tử trùng ({item.get('role')}, {item.get('name')!r}) nhưng thiếu region",
+            }
+        matched = [r for r in same if str(r.get("region") or "").strip() == desired_region]
+        if not matched:
+            matched = [r for r in same if str(r.get("region") or "").strip().casefold() == desired_region.casefold()]
+        if len(matched) != 1:
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_TARGET",
+                "need_reobserve": True,
+                "detail": f"không phân giải duy nhất được region={desired_region!r} cho ({item.get('role')}, {item.get('name')!r})",
+            }
+        item = matched[0]
+        ref = str(item["ref"])
+
+    st = ref_state(page, ref)
+    expected_fp = str(item.get("fingerprint") or f"{item.get('role', '')}|{item.get('name', '')}|{item.get('region', '')}")
+    if not st.get("connected") or str(st.get("fingerprint") or "") != expected_fp:
+        return {
+            "ok": False,
+            "error_code": "STALE_REF",
+            "need_reobserve": True,
+            "detail": f"ref {ref} đã cũ hoặc thay đổi DOM ({st.get('fingerprint')!r} != {expected_fp!r})",
+        }
 
     el = ref_handle(page, ref)
     if el is None:

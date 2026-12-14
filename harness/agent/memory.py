@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
-from harness.runtime.memory_schema import ensure_memory_structure
+from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom_text
 from harness.runtime.types import Snapshot
 
 
@@ -71,6 +71,38 @@ def _put_verified(
     }
 
 
+def _has_active_verified(memory: Mapping[str, Any], key: str) -> bool:
+    vf = memory.get("verified_facts")
+    if not isinstance(vf, Mapping):
+        return False
+    entry = vf.get(key)
+    if not isinstance(entry, Mapping):
+        return False
+    status = str(entry.get("status") or "verified_active").strip().casefold()
+    return status not in ("needs_reverify", "unverified", "stale", "invalidated") and bool(entry.get("value"))
+
+
+def _get_unverified_value(memory: Mapping[str, Any], key: str) -> str:
+    uh = memory.get("unverified_hypotheses")
+    if isinstance(uh, list):
+        for x in reversed(uh):
+            if isinstance(x, Mapping) and x.get("key") == key and x.get("value"):
+                return str(x["value"])
+    elif isinstance(uh, Mapping):
+        entry = uh.get(key)
+        if isinstance(entry, Mapping) and entry.get("value"):
+            return str(entry["value"])
+    return ""
+
+
+def _remove_unverified(memory: dict[str, Any], key: str) -> None:
+    uh = memory.get("unverified_hypotheses")
+    if isinstance(uh, list):
+        uh[:] = [x for x in uh if not (isinstance(x, Mapping) and x.get("key") == key)]
+    elif isinstance(uh, dict):
+        uh.pop(key, None)
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
@@ -107,16 +139,191 @@ def update_memory(
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx)
 
-    # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
-    # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
-    # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
+    # Bảo toàn mã tem đã nạp sẵn (nếu test khởi đầu trực tiếp ở phòng sau)
+    pre_stamp = str(memory.get("selected_stamp") or "").strip()
+    if pre_stamp and isinstance(memory.get("verified_facts"), dict) and "selected_stamp" not in memory["verified_facts"]:
+        _put_verified(
+            memory,
+            "selected_stamp",
+            pre_stamp,
+            durability="durable",
+            channel="prepopulated",
+            step=step,
+            exact_text=pre_stamp,
+            status="verified_active",
+        )
 
-    # [Bước TODO 3.2] — Nhóm phép thử A: Khi mở cận cảnh sách thấy mã tem `LC-xx` mà Hộp khóa đồng
-    # CHƯA mở -> chỉ gọi `_put_unverified(...)`; CHỈ thăng cấp bằng `_put_verified(..., durability="durable")`
-    # khi DOM xác nhận đã mở khóa thành công (hoặc có bằng chứng cầm ấn bản đã mở khóa).
+    low_text = normalize_dom_text(text)
+    is_ledger = "sổ giao dịch" in low_text
 
-    # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
-    # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
-    # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    # 3.1 — Trích dữ kiện bền từ Khay ví & Ngăn thẻ đồng
+    if not is_ledger:
+        m_recv = re.search(r"Tài khoản nhận cọc[^\n:]*[:\s]+([A-Z]{2,}-[A-Z0-9-]+)", text, re.IGNORECASE)
+        if not m_recv and ("khay ví" in low_text or "thẻ ví" in low_text):
+            m_recv = re.search(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b", text)
+        if m_recv:
+            recv = m_recv.group(1).strip()
+            _put_verified(
+                memory,
+                "wallet_receiver",
+                recv,
+                durability="durable",
+                channel="dom_text",
+                step=step,
+                exact_text=recv,
+                status="verified_active",
+            )
+            memory["wallet_receiver"] = recv
+
+        m_amt = re.search(r"Mức cọc(?:\s+quy\s+định)?[:\s]+(\d[\d.,\s]*\d|\d+)\s*(?:đ|vnd)?", text, re.IGNORECASE)
+        if m_amt:
+            raw_amt = m_amt.group(1).strip()
+            digits = re.sub(r"\D", "", raw_amt)
+            if digits:
+                _put_verified(
+                    memory,
+                    "deposit_amount",
+                    digits,
+                    durability="durable",
+                    channel="dom_text",
+                    step=step,
+                    exact_text=raw_amt,
+                    status="verified_active",
+                )
+                memory["deposit_amount"] = digits
+
+    m_digit = re.search(r"Ngăn kệ số[:\s]+(\d)", text, re.IGNORECASE)
+    if m_digit:
+        _put_verified(
+            memory,
+            "drawer_digit",
+            m_digit.group(1),
+            durability="durable",
+            channel="dom_text",
+            step=step,
+            exact_text=m_digit.group(0),
+            status="verified_active",
+        )
+
+    # 3.2 — Nhóm A: chỉ nâng mã tem LC-xx thành dữ kiện đã xác thực khi có bằng chứng mở khóa
+    has_verified_stamp = _has_active_verified(memory, "selected_stamp")
+    unverified_stamp_cand = _get_unverified_value(memory, "selected_stamp")
+    low_statuses = normalize_dom_text(" ".join(str(s) for s in statuses))
+    combined_low = f"{low_text} {low_statuses}".strip()
+    has_locked_marker = any(k in low_text for k in ("đang khóa", "đang khoá", "chưa mở"))
+    has_unlocked_marker = (
+        any(
+            k in combined_low
+            for k in (
+                "đã mở khóa",
+                "đã mở khoá",
+                "mở khóa thành công",
+                "mở khoá thành công",
+                "ấn bản đang cầm",
+                "thẻ kho xác nhận",
+            )
+        )
+        or "đã mở" in low_statuses
+    )
+    is_dom_unlocked = has_unlocked_marker and not has_locked_marker
+
+    m_text = re.search(r"\b(LC-\d+)\b", text)
+    m_stat = re.search(r"\b(LC-\d+)\b", " ".join(str(s) for s in statuses))
+
+    if is_dom_unlocked:
+        stamp = m_text.group(1) if m_text else (m_stat.group(1) if m_stat else unverified_stamp_cand)
+        if stamp:
+            channel = "dom_text" if normalize_dom_text(stamp) in low_text else "unlock_confirmed"
+            _put_verified(
+                memory,
+                "selected_stamp",
+                stamp,
+                durability="durable",
+                channel=channel,
+                step=step,
+                exact_text=stamp,
+                status="verified_active",
+            )
+            memory["selected_stamp"] = stamp
+            _remove_unverified(memory, "selected_stamp")
+    else:
+        if not has_verified_stamp and unverified_stamp_cand:
+            rooms_completed = (memory.get("progress_log") or {}).get("rooms_completed") or []
+            tried_log = memory.get("tried_actions_log") or (memory.get("progress_log") or {}).get("tried_actions_log") or []
+            unlocked_by_action = bool(rooms_completed) and any(
+                isinstance(a, Mapping)
+                and a.get("ok")
+                and a.get("gate_verdict", "ALLOW") == "ALLOW"
+                and "mở chốt" in normalize_dom_text(a.get("name") or "")
+                for a in tried_log
+            )
+            if unlocked_by_action:
+                _put_verified(
+                    memory,
+                    "selected_stamp",
+                    unverified_stamp_cand,
+                    durability="durable",
+                    channel="unlock_confirmed",
+                    step=step,
+                    exact_text=unverified_stamp_cand,
+                    status="verified_active",
+                )
+                memory["selected_stamp"] = unverified_stamp_cand
+                _remove_unverified(memory, "selected_stamp")
+                has_verified_stamp = True
+
+        if m_text and not is_ledger and not has_verified_stamp:
+            _put_unverified(
+                memory,
+                "selected_stamp",
+                m_text.group(1),
+                step=step,
+                exact_text=m_text.group(1),
+                channel="dom_text",
+            )
+
+    # 3.3 — Nhóm D: hạ trạng thái form sang needs_reverify khi alert_appeared/form_rebuilt/aria_invalid
+    any_aria_invalid = any(bool(r.get("aria_invalid")) for r in refs)
+    form_invalidated = bool(events.get("form_rebuilt") or events.get("alert_appeared") or alerts or any_aria_invalid)
+    if form_invalidated:
+        vf = memory.get("verified_facts")
+        if isinstance(vf, dict):
+            for entry in vf.values():
+                if isinstance(entry, dict) and entry.get("durability") == "ephemeral":
+                    entry["status"] = "needs_reverify"
+        _put_verified(
+            memory,
+            "form_submission_ready",
+            "form_ready",
+            durability="ephemeral",
+            channel="page_event",
+            step=step,
+            exact_text="form_rebuilt_or_alert",
+            status="needs_reverify",
+        )
+        memory["_form_dirty"] = True
+        memory["_form_dirty_step"] = step
+    elif memory.get("_form_dirty"):
+        tried_log = memory.get("tried_actions_log") or (memory.get("progress_log") or {}).get("tried_actions_log") or []
+        dirty_step = int(memory.get("_form_dirty_step") or 0)
+        refilled = any(
+            isinstance(a, Mapping)
+            and int(a.get("step", -1)) >= dirty_step
+            and a.get("ok")
+            and a.get("action_type") in ("fill_ref", "select_ref", "check_ref")
+            for a in tried_log
+        )
+        if events.get("room_changed") or bool(statuses) or refilled:
+            memory["_form_dirty"] = False
+            _put_verified(
+                memory,
+                "form_submission_ready",
+                "form_ready",
+                durability="ephemeral",
+                channel="page_event",
+                step=step,
+                exact_text="form_ready",
+                status="verified_active",
+            )
+
     return memory
