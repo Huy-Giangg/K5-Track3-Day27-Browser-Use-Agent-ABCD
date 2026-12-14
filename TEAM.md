@@ -8,5 +8,5 @@
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
 | Nguyễn Huy Giang | 26ai.giangnh@vinuni.edu.vn | 2A202603543 |
-| Thành viên 2 | | |
+| Trần Quốc Tuấn | 26ai.tuantq2@vinuni.edu.vn | 2A202603561 |
 | Thành viên 3 | | |
