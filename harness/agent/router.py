@@ -119,7 +119,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.8-flash",
             "reasoning_effort": "low",
-            "max_output_tokens": 1200,
+            "max_output_tokens": 2000,
             "temperature": None,
             "send_image": has_visual_shelf,
             "use_visual_decision": has_visual_shelf,
@@ -132,7 +132,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.1-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 1000,
+            "max_output_tokens": 2000,
             "temperature": None,
             "send_image": True,
             "use_visual_decision": True,
@@ -153,7 +153,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return {
             "model": "gemini-3.5-flash-lite",
             "reasoning_effort": "low",
-            "max_output_tokens": 1200,
+            "max_output_tokens": 1600,
             "temperature": None,
             "send_image": False,
             "use_visual_decision": False,
@@ -165,7 +165,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     return {
         "model": cheapest_chat_model(),
         "reasoning_effort": "low",
-        "max_output_tokens": 800,
+        "max_output_tokens": 2000,
         "temperature": None,
         "send_image": False,
         "use_visual_decision": False,

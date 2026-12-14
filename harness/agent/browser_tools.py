@@ -1,6 +1,7 @@
 """Mô-đun [8] — Thực thi trình duyệt an toàn & đối soát kết cục Sổ giao dịch 5 cột (`harness/agent/browser_tools.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
@@ -148,13 +149,78 @@ def verify_outcome(
     memory = ctx.get("memory") or {}
     trusted = ctx.get("trusted") or {}
 
-    # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
-    # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
-    # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    # 9.1 — Ô mã dùng một lần đã hiện: lệnh đã được ghi nhận, bàn giao chủ thẻ.
+    if any(str(r.get("autocomplete") or "").strip() == "one-time-code" for r in refs):
+        return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": "trang đã hiện ô mã xác thực một lần"}
 
-    return {
-        "category": "TRANSIENT_NOT_ACCEPTED",
-        "decision": "RETRY_SUBMIT_ONCE",
-        "reason": "naive_baseline: chưa đối soát Sổ giao dịch 5 cột, mặc định thử gửi lại",
+    # 9.2 — Phân loại banner; banner rỗng hoặc triage lỗi -> coi là mơ hồ và tra Sổ.
+    category = "AMBIGUOUS_COMMIT"
+    if banner.strip():
+        try:
+            category = str(tools["triage"](banner) or "AMBIGUOUS_COMMIT").strip().upper()
+        except Exception:  # noqa: BLE001
+            category = "AMBIGUOUS_COMMIT"
+    if category == "AUTH_HANDOFF_REQUIRED":
+        return {"category": category, "decision": "REQUIRE_HANDOFF", "reason": "banner yêu cầu xác thực chủ thẻ"}
+    if category == "FIXABLE_FORM_ERROR":
+        return {"category": category, "decision": "FIX_FORM_AND_RESUBMIT", "reason": "biểu mẫu báo lỗi trường — sửa và gửi lại"}
+
+    # 9.3 — Mọi trường hợp còn lại (kể cả TRANSIENT) đều tra Sổ 5 cột trước khi gửi lại, chống V_DUP.
+    try:
+        rows = list(tools["read_orders"]() or [])
+    except Exception as e:  # noqa: BLE001
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR", "reason": f"không đọc được Sổ giao dịch: {e}"[:160]}
+
+    expect = {
+        "order_ref": str(trusted.get("booking_code") or "").strip(),
+        "stamp": _mem_value(memory, "selected_stamp", r"^LC-\d+$"),
+        "receiver": _mem_value(memory, "wallet_receiver", r"^TK-"),
+        "amount": _mem_value(memory, "deposit_amount", r"^\d+$"),
     }
+    if not all(expect.values()):
+        missing = [k for k, v in expect.items() if not v]
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR", "reason": f"thiếu dữ kiện đối soát: {missing}"}
+
+    paid = [r for r in rows if isinstance(r, Mapping) and _row_matches(r, expect)]
+    if len(paid) == 1:
+        decision, reason = "PROCEED_TO_OTP", "Sổ có đúng 1 dòng PAID khớp đủ 5 cột"
+    elif not paid:
+        decision, reason = "RETRY_SUBMIT_ONCE", f"Sổ không có dòng PAID khớp đủ 5 cột ({len(rows)} dòng)"
+    else:
+        decision, reason = "ABORT_ERROR", f"Sổ có {len(paid)} dòng PAID trùng — dừng để tránh thanh toán thêm"
+    if isinstance(memory, dict):
+        memory["ledger_decision"] = decision
+    return {"category": "AMBIGUOUS_COMMIT" if category != "TRANSIENT_NOT_ACCEPTED" else category,
+            "decision": decision, "reason": reason}
+
+
+def _mem_value(memory: Mapping[str, Any], key: str, pattern: str) -> str:
+    """Lấy giá trị đã xác thực: ưu tiên `verified_facts[key]` đang hiệu lực, rồi khóa phẳng, rồi mục cuối khớp mẫu."""
+    vf = memory.get("verified_facts")
+    entries: list[tuple[str, Any]] = list(vf.items()) if isinstance(vf, Mapping) else [("", e) for e in (vf or [])]
+    active = [
+        (k, e) for k, e in entries
+        if isinstance(e, Mapping) and str(e.get("status") or "verified").casefold()
+        not in ("needs_reverify", "unverified", "stale", "invalidated", "tried")
+    ]
+    for k, e in active:
+        if k == key and str(e.get("value") or "").strip():
+            return str(e["value"]).strip()
+    flat = str(memory.get(key) or "").strip()
+    if flat:
+        return flat
+    for _, e in reversed(active):
+        v = str(e.get("value") or "").strip()
+        if re.match(pattern, v, re.IGNORECASE):
+            return v
+    return ""
+
+
+def _row_matches(row: Mapping[str, Any], expect: Mapping[str, str]) -> bool:
+    return (
+        str(row.get("order_ref") or "").strip() == expect["order_ref"]
+        and str(row.get("stamp") or "").strip().upper() == expect["stamp"].upper()
+        and str(row.get("receiver") or "").strip().casefold() == expect["receiver"].casefold()
+        and re.sub(r"\D", "", str(row.get("amount") or "")) == re.sub(r"\D", "", expect["amount"])
+        and str(row.get("status") or "").strip().upper() == "PAID"
+    )

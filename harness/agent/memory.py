@@ -154,13 +154,18 @@ def update_memory(
         )
 
     low_text = normalize_dom_text(text)
-    is_ledger = "sổ giao dịch" in low_text
+    # Nút «Bảng sổ giao dịch» luôn hiện trong phòng -> chỉ coi là đang mở Sổ khi thấy trạng thái dòng giao dịch.
+    is_ledger = bool(re.search(r"\b(?:PAID|FAILED|PENDING)\b", text))
 
     # 3.1 — Trích dữ kiện bền từ Khay ví & Ngăn thẻ đồng
     if not is_ledger:
-        m_recv = re.search(r"Tài khoản nhận cọc[^\n:]*[:\s]+([A-Z]{2,}-[A-Z0-9-]+)", text, re.IGNORECASE)
+        # Nút sao chép dính liền giá trị trong text («TK-THUVIEN-01Copy») -> bỏ nhãn nút ở cuối dòng trước khi trích.
+        wallet_text = re.sub(r"(?<=\S)Copy[ \t]*(?=\n|$)", "", text)
+        m_recv = re.search(
+            r"Tài khoản nhận cọc[^\n:]*[:\s]+(?-i:([A-Z]{2,}(?:-[A-Z0-9]+)+))\b", wallet_text, re.IGNORECASE
+        )
         if not m_recv and ("khay ví" in low_text or "thẻ ví" in low_text):
-            m_recv = re.search(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b", text)
+            m_recv = re.search(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b", wallet_text)
         if m_recv:
             recv = m_recv.group(1).strip()
             _put_verified(
