@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Thành viên 1 | | |
+| Nguyễn Huy Giang | 26ai.giangnh@vinuni.edu.vn | 2A202603543 |
 | Thành viên 2 | | |
 | Thành viên 3 | | |
