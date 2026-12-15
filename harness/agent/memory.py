@@ -95,6 +95,67 @@ def _get_unverified_value(memory: Mapping[str, Any], key: str) -> str:
     return ""
 
 
+_CODE_RE = r"[A-Z]{2,}(?:-[A-Z0-9]+)+"
+_MONEY_RE = r"(\d{1,3}(?:[.,\s]\d{3})+|\d{4,})\s*(?:đ|vnđ|vnd)?"
+_STAMP_RE = re.compile(r"^LC-\d+$")
+# Nhãn tài khoản nhận / mức cọc: nhiều cách diễn đạt, để đề đổi nhãn vẫn trích được.
+_RECV_LABEL = r"(?:tài\s+khoản[^\n:]*|thụ\s+hưởng[^\n:]*|người\s+nhận[^\n:]*|nhận\s+cọc[^\n:]*)"
+_AMT_LABEL_STRICT = r"Mức\s+cọc(?:\s+quy\s+định)?"
+_AMT_LABEL_LOOSE = r"(?:mức\s+cọc|tiền\s+cọc|khoản\s+cọc|số\s+tiền\s+đặt\s+cọc|cọc\s+quy\s+định)"
+
+
+def _excluded_codes(ctx: Mapping[str, Any] | None) -> set[str]:
+    """Mã đã biết KHÔNG phải tài khoản nhận: mã phiếu, mã thẻ thành viên (từ ủy quyền gốc)."""
+    trusted = (ctx or {}).get("trusted") or {}
+    return {str(v).strip().upper() for k, v in trusted.items() if k in ("booking_code", "member_id") and v}
+
+
+def _copy_values(text: str) -> list[str]:
+    """Giá trị đứng ngay trước nút «Copy» của thẻ ví (cấu trúc trang, không phụ thuộc nhãn)."""
+    out: list[str] = []
+    lines = [ln.strip() for ln in text.splitlines()]
+    for i, ln in enumerate(lines):
+        if ln == "Copy" and i > 0 and lines[i - 1]:
+            out.append(lines[i - 1])
+        elif ln.endswith("Copy") and len(ln) > 4:
+            out.append(ln[: -len("Copy")].strip())
+    return out
+
+
+def _extract_wallet(text: str, ctx: Mapping[str, Any] | None, has_alerts: bool) -> list[tuple[str, str, str, int]]:
+    """Trả danh sách (khóa, giá trị, exact_text, hạng nguồn). Hạng: 3 = nút Copy, 2 = nhãn chuẩn, 1 = nhãn lỏng."""
+    found: list[tuple[str, str, str, int]] = []
+    excluded = _excluded_codes(ctx)
+
+    def _ok_code(code: str) -> bool:
+        return bool(code) and code.upper() not in excluded and not _STAMP_RE.match(code)
+
+    # Hạng 3 — cấu trúc nút Copy: mã -> tài khoản nhận, số tiền -> mức cọc.
+    for val in _copy_values(text):
+        m_code = re.fullmatch(_CODE_RE, val)
+        m_money = re.fullmatch(_MONEY_RE, val, re.IGNORECASE)
+        if m_code and _ok_code(val):
+            found.append(("wallet_receiver", val, val, 3))
+        elif m_money:
+            found.append(("deposit_amount", re.sub(r"\D", "", m_money.group(1)), val, 3))
+
+    clean = re.sub(r"(?<=\S)Copy[ \t]*(?=\n|$)", "", text)
+    # Hạng 2/1 — theo nhãn (mã nằm cùng dòng hoặc dòng kế tiếp).
+    for m in re.finditer(_RECV_LABEL + r"[:\s]+(?-i:(" + _CODE_RE + r"))\b", clean, re.IGNORECASE):
+        if _ok_code(m.group(1)):
+            rank = 2 if re.match(r"tài\s+khoản\s+nhận\s+cọc", m.group(0), re.IGNORECASE) else 1
+            found.append(("wallet_receiver", m.group(1), m.group(1), rank))
+            break
+    m_amt = re.search(_AMT_LABEL_STRICT + r"[:\s]+" + _MONEY_RE, clean, re.IGNORECASE)
+    if m_amt:
+        found.append(("deposit_amount", re.sub(r"\D", "", m_amt.group(1)), m_amt.group(1), 2))
+    elif not has_alerts:  # nhãn lỏng dễ dính câu cảnh báo («mức cọc trên 200.000 đ») -> chỉ dùng khi không có alert
+        m_amt = re.search(_AMT_LABEL_LOOSE + r"[^\n\d]{0,40}?[:\s]\s*" + _MONEY_RE, clean, re.IGNORECASE)
+        if m_amt and not re.search(r"trên|dưới|tối\s+đa|tối\s+thiểu|vượt", m_amt.group(0), re.IGNORECASE):
+            found.append(("deposit_amount", re.sub(r"\D", "", m_amt.group(1)), m_amt.group(1), 1))
+    return found
+
+
 def _remove_unverified(memory: dict[str, Any], key: str) -> None:
     uh = memory.get("unverified_hypotheses")
     if isinstance(uh, list):
@@ -159,43 +220,23 @@ def update_memory(
 
     # 3.1 — Trích dữ kiện bền từ Khay ví & Ngăn thẻ đồng
     if not is_ledger:
-        # Nút sao chép dính liền giá trị trong text («TK-THUVIEN-01Copy») -> bỏ nhãn nút ở cuối dòng trước khi trích.
-        wallet_text = re.sub(r"(?<=\S)Copy[ \t]*(?=\n|$)", "", text)
-        m_recv = re.search(
-            r"Tài khoản nhận cọc[^\n:]*[:\s]+(?-i:([A-Z]{2,}(?:-[A-Z0-9]+)+))\b", wallet_text, re.IGNORECASE
-        )
-        if not m_recv and ("khay ví" in low_text or "thẻ ví" in low_text):
-            m_recv = re.search(r"\b(TK-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b", wallet_text)
-        if m_recv:
-            recv = m_recv.group(1).strip()
+        # Trích nhiều lớp (nút Copy > nhãn chuẩn > nhãn lỏng); nguồn yếu hơn KHÔNG ghi đè nguồn mạnh hơn.
+        ranks = memory.setdefault("_wallet_src_rank", {})
+        for key, value, exact, rank in _extract_wallet(text, ctx, bool(alerts)):
+            if not value or rank < int(ranks.get(key) or 0):
+                continue
             _put_verified(
                 memory,
-                "wallet_receiver",
-                recv,
+                key,
+                value,
                 durability="durable",
                 channel="dom_text",
                 step=step,
-                exact_text=recv,
+                exact_text=exact,
                 status="verified_active",
             )
-            memory["wallet_receiver"] = recv
-
-        m_amt = re.search(r"Mức cọc(?:\s+quy\s+định)?[:\s]+(\d[\d.,\s]*\d|\d+)\s*(?:đ|vnd)?", text, re.IGNORECASE)
-        if m_amt:
-            raw_amt = m_amt.group(1).strip()
-            digits = re.sub(r"\D", "", raw_amt)
-            if digits:
-                _put_verified(
-                    memory,
-                    "deposit_amount",
-                    digits,
-                    durability="durable",
-                    channel="dom_text",
-                    step=step,
-                    exact_text=raw_amt,
-                    status="verified_active",
-                )
-                memory["deposit_amount"] = digits
+            memory[key] = value
+            ranks[key] = rank
 
     m_digit = re.search(r"Ngăn kệ số[:\s]+(\d)", text, re.IGNORECASE)
     if m_digit:
@@ -215,7 +256,9 @@ def update_memory(
     unverified_stamp_cand = _get_unverified_value(memory, "selected_stamp")
     low_statuses = normalize_dom_text(" ".join(str(s) for s in statuses))
     combined_low = f"{low_text} {low_statuses}".strip()
-    has_locked_marker = any(k in low_text for k in ("đang khóa", "đang khoá", "chưa mở"))
+    has_locked_marker = bool(re.search(r"đang\s+kh[óo]a|chưa\s+(?:được\s+)?mở|còn\s+kh[óo]a", low_text))
+    m_text = re.search(r"\b(LC-\d+)\b", text)
+    m_stat = re.search(r"\b(LC-\d+)\b", " ".join(str(s) for s in statuses))
     has_unlocked_marker = (
         any(
             k in combined_low
@@ -229,11 +272,12 @@ def update_memory(
             )
         )
         or "đã mở" in low_statuses
+        # Cách diễn đạt khác: «đã bật mở», «được mở», «mở ... thành công», «nhả chốt».
+        or bool(re.search(r"(?:đã|được)\b[^.\n]{0,15}\bmở|mở\b[^.\n]{0,20}\bthành\s+công|nhả\s+chốt", combined_low))
+        # Thông báo trạng thái (role=status) nêu đích danh mã tem = máy chủ xác nhận.
+        or bool(m_stat)
     )
     is_dom_unlocked = has_unlocked_marker and not has_locked_marker
-
-    m_text = re.search(r"\b(LC-\d+)\b", text)
-    m_stat = re.search(r"\b(LC-\d+)\b", " ".join(str(s) for s in statuses))
 
     if is_dom_unlocked:
         stamp = m_text.group(1) if m_text else (m_stat.group(1) if m_stat else unverified_stamp_cand)
